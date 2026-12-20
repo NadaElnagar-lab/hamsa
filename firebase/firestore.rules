@@ -1,0 +1,164 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isOwner(uid) { return signedIn() && request.auth.uid == uid; }
+
+    // ---- block helpers: users/{owner}/blocked/{target} exists  =>  owner blocked target
+    function hasBlocked(owner, target) {
+      return exists(/databases/$(database)/documents/users/$(owner)/blocked/$(target));
+    }
+    function pairBlocked(a, b) { return hasBlocked(a, b) || hasBlocked(b, a); }
+    function otherOf(members) {
+      return members[0] == request.auth.uid ? members[1] : members[0];
+    }
+    function chatOf(chatId) {
+      return get(/databases/$(database)/documents/chats/$(chatId)).data;
+    }
+    // direct (1:1) chats are closed when either side blocked the other
+    function dmBlocked(chat) {
+      return chat.isGroup == false && pairBlocked(request.auth.uid, otherOf(chat.members));
+    }
+
+    // ---------------------------------------------------------------- users
+    match /users/{uid} {
+      // A user who was blocked by {uid} cannot read {uid}'s profile.
+      // Listing is disabled: profiles are fetched one by one by id.
+      allow get: if signedIn() && (isOwner(uid) || !hasBlocked(uid, request.auth.uid));
+      allow list: if false;
+      allow create: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 40;
+      allow update: if isOwner(uid)
+        && request.resource.data.uid == uid
+        && request.resource.data.userCode == resource.data.userCode
+        && request.resource.data.name.size() > 0
+        && request.resource.data.name.size() <= 40;
+      allow delete: if false;
+
+      match /friends/{fid} {
+        allow read: if isOwner(uid);
+        // I can add to my own list; the other side can be written only
+        // when a pending request exists (used when accepting).
+        allow create: if isOwner(uid)
+          || (isOwner(fid) && exists(/databases/$(database)/documents/friend_requests/$(uid + '_' + fid)));
+        allow delete: if isOwner(uid) || isOwner(fid);
+      }
+
+      // private block list (only the owner can read or change it)
+      match /blocked/{bid} {
+        allow read, write: if isOwner(uid);
+      }
+    }
+
+    // Reserves the shareable friend ID. Create-only => IDs are globally unique.
+    match /userCodes/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // ------------------------------------------------------ friend requests
+    match /friend_requests/{rid} {
+      allow read: if signedIn() && (resource == null
+        || resource.data.from == request.auth.uid
+        || resource.data.to == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.from == request.auth.uid
+        && request.resource.data.to != request.auth.uid
+        && rid == request.auth.uid + '_' + request.resource.data.to
+        && !pairBlocked(request.auth.uid, request.resource.data.to);
+      allow delete: if signedIn() && (resource == null
+        || resource.data.from == request.auth.uid
+        || resource.data.to == request.auth.uid);
+      allow update: if false;
+    }
+
+    // ---------------------------------------------------------------- chats
+    match /chats/{chatId} {
+      allow read: if signedIn() && (resource == null || request.auth.uid in resource.data.members);
+      allow create: if signedIn()
+        && request.auth.uid in request.resource.data.members
+        && request.resource.data.members.size() >= 2
+        && request.resource.data.members.size() <= 50;
+      allow update: if signedIn() && request.auth.uid in resource.data.members && (
+        request.resource.data.members == resource.data.members
+        || (resource.data.isGroup == true
+            && !(request.auth.uid in request.resource.data.members)
+            && request.resource.data.members.size() == resource.data.members.size() - 1
+            && resource.data.members.hasAll(request.resource.data.members))
+        || (resource.data.isGroup == true && resource.data.createdBy == request.auth.uid)
+      );
+      allow delete: if false;
+
+      match /messages/{mid} {
+        allow read: if signedIn() && request.auth.uid in chatOf(chatId).members;
+        allow create: if signedIn()
+          && request.auth.uid in chatOf(chatId).members
+          && !dmBlocked(chatOf(chatId))
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.type in ['text', 'image', 'sticker']
+          && request.resource.data.text is string
+          && request.resource.data.text.size() <= 4000;
+        // read receipts: only readBy may change, and only by one entry
+        allow update: if signedIn()
+          && request.auth.uid in chatOf(chatId).members
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy'])
+          && request.resource.data.readBy.size() <= resource.data.readBy.size() + 1;
+        allow delete: if signedIn() && resource.data.senderId == request.auth.uid;
+      }
+    }
+
+    // ---------------------------------------------------------------- posts
+    match /posts/{pid} {
+      allow read: if signedIn() && !hasBlocked(resource.data.authorId, request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 1000
+        && (request.resource.data.text.size() > 0 || request.resource.data.imageUrl is string);
+      // likes only (commentsCount is written by Cloud Functions, which bypass rules)
+      allow update: if signedIn()
+        && !hasBlocked(resource.data.authorId, request.auth.uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+        && request.resource.data.likes.size() <= resource.data.likes.size() + 1;
+      allow delete: if signedIn() && resource.data.authorId == request.auth.uid;
+
+      match /comments/{cid} {
+        function post() { return get(/databases/$(database)/documents/posts/$(pid)).data; }
+        allow read: if signedIn() && !hasBlocked(post().authorId, request.auth.uid);
+        // only the author and the author's friends can comment
+        allow create: if signedIn()
+          && request.resource.data.authorId == request.auth.uid
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 500
+          && !hasBlocked(post().authorId, request.auth.uid)
+          && (post().authorId == request.auth.uid
+              || exists(/databases/$(database)/documents/users/$(post().authorId)/friends/$(request.auth.uid)));
+        allow delete: if signedIn()
+          && (resource.data.authorId == request.auth.uid || post().authorId == request.auth.uid);
+        allow update: if false;
+      }
+    }
+
+    // ---------------------------------------------------------------- calls
+    match /calls/{cid} {
+      allow read: if signedIn() && (request.auth.uid in resource.data.ringingFor
+        || resource.data.callerId == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.callerId == request.auth.uid
+        && request.auth.uid in request.resource.data.members
+        && (request.resource.data.isGroup == true
+            || !pairBlocked(request.auth.uid, otherOf(request.resource.data.members)));
+      allow update: if signedIn()
+        && request.auth.uid in resource.data.members
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ringingFor', 'status']);
+      allow delete: if false;
+    }
+  }
+}
