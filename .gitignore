@@ -67,3 +67,5 @@ functions/node_modules/
 .idea/
 *.iml
 android/build/
+
+android/build/
