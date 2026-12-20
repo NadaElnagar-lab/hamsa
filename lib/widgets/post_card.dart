@@ -138,20 +138,16 @@ class PostCard extends StatelessWidget {
                 ),
                 const SizedBox(width: 6),
                 InkWell(
-                  key: const Key('comment_button'),
-                  borderRadius: BorderRadius.circular(20),
-                  onTap: onComment,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.mode_comment_outlined, color: AppColors.textSoft, size: 21),
-                        const SizedBox(width: 6),
-                        Text('${post.commentsCount}', style: const TextStyle(fontWeight: FontWeight.w700)),
-                      ],
-                    ),
-                  ),
-                ),
+    key: const Key('comment_button'),
+    borderRadius: BorderRadius.circular(20),
+    onTap: onComment,
+    child: const Padding(
+    padding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+    child: Icon(Icons.mode_comment_outlined, color: AppColors.textSoft, size: 21),
+    ),
+    ),
+
+
               ],
             ),
           ],
